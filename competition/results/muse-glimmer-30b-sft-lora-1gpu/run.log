@@ -1,0 +1,109 @@
+[compare] scratch root /vol/ref-root (from --root)
+[compare] muse-glimmer-30b-sft-lora-1gpu: 72 measured launches, up to 36 largest-batch probes and 2 discarded warm-up launches, each a model load and 25 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /vol/previews/official-cf6c677a/result/max-batch/1024x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 2 base in /vol/previews/official-cf6c677a/result/max-batch/1024x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 4 base in /vol/previews/official-cf6c677a/result/max-batch/1024x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 8 base in /vol/previews/official-cf6c677a/result/max-batch/1024x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /vol/previews/official-cf6c677a/result/max-batch/1024x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 base in /vol/previews/official-cf6c677a/result/max-batch/1024x32
+[compare] seq 1k, batch max: the base fits batch 16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /vol/previews/official-cf6c677a/result/max-batch/2048x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 2 base in /vol/previews/official-cf6c677a/result/max-batch/2048x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 4 base in /vol/previews/official-cf6c677a/result/max-batch/2048x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /vol/previews/official-cf6c677a/result/max-batch/2048x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 base in /vol/previews/official-cf6c677a/result/max-batch/2048x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 12 base in /vol/previews/official-cf6c677a/result/max-batch/2048x12
+[compare] seq 2k, batch max: the base fits batch 8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /vol/previews/official-cf6c677a/result/max-batch/4096x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 2 base in /vol/previews/official-cf6c677a/result/max-batch/4096x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 4 base in /vol/previews/official-cf6c677a/result/max-batch/4096x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 8 base in /vol/previews/official-cf6c677a/result/max-batch/4096x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 6 base in /vol/previews/official-cf6c677a/result/max-batch/4096x6
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /vol/previews/official-cf6c677a/result/max-batch/4096x5
+[compare] seq 4k, batch max: the base fits batch 5
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /vol/previews/official-cf6c677a/result/max-batch/8192x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /vol/previews/official-cf6c677a/result/max-batch/8192x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 4 base in /vol/previews/official-cf6c677a/result/max-batch/8192x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 3 base in /vol/previews/official-cf6c677a/result/max-batch/8192x3
+[compare] seq 8k, batch max: the base fits batch 2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /vol/previews/official-cf6c677a/result/max-batch/16384x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 2 base in /vol/previews/official-cf6c677a/result/max-batch/16384x2
+[compare] seq 16k, batch max: the base fits batch 1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /vol/previews/official-cf6c677a/result/max-batch/32768x1
+[compare] seq 32k, batch max: the base fits batch - (not even 1)
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /vol/previews/official-cf6c677a/result/1024x1/warm-up-head
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /vol/previews/official-cf6c677a/result/1024x1/warm-up-base
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /vol/previews/official-cf6c677a/result/1024x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /vol/previews/official-cf6c677a/result/1024x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /vol/previews/official-cf6c677a/result/1024x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /vol/previews/official-cf6c677a/result/1024x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /vol/previews/official-cf6c677a/result/1024x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /vol/previews/official-cf6c677a/result/1024x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 head in /vol/previews/official-cf6c677a/result/1024x16/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /vol/previews/official-cf6c677a/result/1024x16/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /vol/previews/official-cf6c677a/result/1024x16/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 head in /vol/previews/official-cf6c677a/result/1024x16/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 head in /vol/previews/official-cf6c677a/result/1024x16/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /vol/previews/official-cf6c677a/result/1024x16/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /vol/previews/official-cf6c677a/result/2048x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /vol/previews/official-cf6c677a/result/2048x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /vol/previews/official-cf6c677a/result/2048x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /vol/previews/official-cf6c677a/result/2048x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /vol/previews/official-cf6c677a/result/2048x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /vol/previews/official-cf6c677a/result/2048x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 head in /vol/previews/official-cf6c677a/result/2048x8/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /vol/previews/official-cf6c677a/result/2048x8/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /vol/previews/official-cf6c677a/result/2048x8/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 head in /vol/previews/official-cf6c677a/result/2048x8/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 head in /vol/previews/official-cf6c677a/result/2048x8/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /vol/previews/official-cf6c677a/result/2048x8/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /vol/previews/official-cf6c677a/result/4096x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /vol/previews/official-cf6c677a/result/4096x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /vol/previews/official-cf6c677a/result/4096x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /vol/previews/official-cf6c677a/result/4096x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /vol/previews/official-cf6c677a/result/4096x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /vol/previews/official-cf6c677a/result/4096x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 head in /vol/previews/official-cf6c677a/result/4096x5/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /vol/previews/official-cf6c677a/result/4096x5/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /vol/previews/official-cf6c677a/result/4096x5/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 head in /vol/previews/official-cf6c677a/result/4096x5/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 head in /vol/previews/official-cf6c677a/result/4096x5/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /vol/previews/official-cf6c677a/result/4096x5/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /vol/previews/official-cf6c677a/result/8192x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /vol/previews/official-cf6c677a/result/8192x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /vol/previews/official-cf6c677a/result/8192x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /vol/previews/official-cf6c677a/result/8192x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /vol/previews/official-cf6c677a/result/8192x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /vol/previews/official-cf6c677a/result/8192x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 head in /vol/previews/official-cf6c677a/result/8192x2/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /vol/previews/official-cf6c677a/result/8192x2/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /vol/previews/official-cf6c677a/result/8192x2/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 head in /vol/previews/official-cf6c677a/result/8192x2/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 head in /vol/previews/official-cf6c677a/result/8192x2/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /vol/previews/official-cf6c677a/result/8192x2/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /vol/previews/official-cf6c677a/result/16384x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /vol/previews/official-cf6c677a/result/16384x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /vol/previews/official-cf6c677a/result/16384x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /vol/previews/official-cf6c677a/result/16384x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /vol/previews/official-cf6c677a/result/16384x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /vol/previews/official-cf6c677a/result/16384x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /vol/previews/official-cf6c677a/result/32768x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /vol/previews/official-cf6c677a/result/32768x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /vol/previews/official-cf6c677a/result/32768x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /vol/previews/official-cf6c677a/result/32768x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /vol/previews/official-cf6c677a/result/32768x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /vol/previews/official-cf6c677a/result/32768x1/base-3
+muse-glimmer-30b-sft-lora-1gpu: base d18283633f24, head cf6c677a462a
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    1,651.6             1,824.1    1.104      61.1      61.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 1k, batch 16                   2,606.4             3,201.0    1.228     111.8      74.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 1                    2,130.7             2,551.5    1.197      64.4      59.8  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 8                    2,582.6             3,170.7    1.228     111.8      74.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 1                    2,404.2             2,893.9    1.204      71.2      61.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 5                    2,569.4             3,137.8    1.221     125.3      78.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 1                    2,487.9             3,019.8    1.214      84.7      66.2  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 2                    2,530.4             3,075.6    1.215     111.8      74.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 16k, batch 1                   2,490.0             3,015.4    1.211     111.8      74.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 32k, batch 1                         -             2,934.9        -         -      91.6  does not fit on base
+gain (geometric mean over 9 of 10 points): 1.202 (+20.2%, 9 points outside noise)
+[compare] wrote /vol/previews/official-cf6c677a/result/result.json
