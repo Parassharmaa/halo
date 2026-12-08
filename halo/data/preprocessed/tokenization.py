@@ -27,6 +27,7 @@ from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_r
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.text_bake import supports_fast_text_bake, tokenize_text_split
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -228,6 +229,8 @@ def tokenize_dataset(
     the baked rows renders none of them."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    if supports_fast_text_bake(tokenizer, config):
+        return tokenize_text_split(dataset, tokenizer, config, split_name)
     if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 

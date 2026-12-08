@@ -1,5 +1,6 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
 from dataclasses import asdict
@@ -11,6 +12,7 @@ from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
+from halo.data.preprocessed.text_bake import supports_fast_text_bake, tokenize_and_pack_text_split
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
@@ -123,21 +125,33 @@ def _tokenize_splits(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
+    *,
+    direct_output_dir: str | None = None,
 ) -> dict[str, Dataset]:
     tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
-        if config.pack_sequences:
-            rows = coordinated_pack(
-                rows,
-                seq_length=config.max_length,
-                strategy=config.packing_strategy,
-                split=split,
-                num_proc=resolve_map_num_proc(config.num_proc),
+        if config.pack_sequences and supports_fast_text_bake(tokenizer_or_processor, config):
+            split_dir = os.path.join(direct_output_dir, split) if direct_output_dir is not None else None
+            rows = tokenize_and_pack_text_split(
+                split_data,
+                tokenizer_or_processor,
+                config,
+                split,
+                split_output_dir=split_dir,
             )
+        else:
+            rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+            if config.pack_sequences:
+                rows = coordinated_pack(
+                    rows,
+                    seq_length=config.max_length,
+                    strategy=config.packing_strategy,
+                    split=split,
+                    num_proc=resolve_map_num_proc(config.num_proc),
+                )
         tokenized[split] = rows
     return tokenized
 
@@ -176,7 +190,11 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        if splits and all(os.path.isfile(os.path.join(output_dir, split, "state.json")) for split in splits):
+            with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
+                json.dump({"splits": list(splits)}, handle)
+        else:
+            DatasetDict(splits).save_to_disk(output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
@@ -208,7 +226,10 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    direct_output_dir = output_dir if output_dir is not None and config.num_shards == 1 else None
+    tokenized = _tokenize_splits(
+        splits, tokenizer_or_processor, config, eos_token_ids, direct_output_dir=direct_output_dir
+    )
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),

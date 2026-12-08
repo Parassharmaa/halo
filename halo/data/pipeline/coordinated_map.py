@@ -52,7 +52,8 @@ logger = logging.getLogger(__name__)
 _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+_PACK_BATCH_ROWS = PACK_BATCH_ROWS
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -76,6 +77,13 @@ _TRL_PACKERS = {
     "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
+
+
+def resolve_packer(strategy: str) -> Callable[[pa.Table, int], pa.Table]:
+    """Return the Arrow batch packer for ``strategy``, raising on an unknown name."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    return _TRL_PACKERS[strategy]
 
 
 def dataset_num_proc_override() -> int | None:

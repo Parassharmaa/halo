@@ -5,6 +5,7 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -53,6 +54,8 @@ logger = info_logger(__name__)
 _TRAIN_TEST_SPLIT_SEED = 42
 
 _DEFAULT_DATA_SEED = 42
+# Local Parquet files up to this size load directly into Arrow memory instead of copying into HF_DATASETS_CACHE.
+_DIRECT_PARQUET_MAX_BYTES = 1 << 30
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
@@ -90,6 +93,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet" and os.path.isfile(key) and os.path.getsize(key) <= _DIRECT_PARQUET_MAX_BYTES:
+                return DatasetDict({"train": Dataset(pq.read_table(key, use_threads=True))})
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
