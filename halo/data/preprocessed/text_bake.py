@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-import itertools
+import array
+import contextlib
+import ctypes
 import json
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import re
+import selectors
+import signal
+import struct
 import unicodedata
 import uuid
 from collections.abc import Callable
@@ -40,7 +46,7 @@ _BPE_CACHE_CAPACITY = 500_000
 _MIN_FORK_ROWS = 2 * PACK_BATCH_ROWS
 # Probe covering contractions, punctuation, whitespace, NFC normalization and emoji for parity self-checks.
 _PARITY_PROBES = (
-    "The quick brown fox's 12345 jumps — isn't it?\n\n   trailing   spaces\t\r\n",
+    "The quick brown fox's 12345 jumps - isn't it?\n\n   trailing   spaces\t\r\n",
     "Café naïve résumé — “quotes” and emoji 🚀🔥 2026!",
     "".join(chr(c) for c in range(1, 128)),
 )
@@ -82,35 +88,45 @@ def _build_byte_level_tables() -> tuple[tuple[str, ...], dict[int, int]]:
 
 
 _BYTE_TO_CHAR, _ASCII_TRANS = _build_byte_level_tables()
+_PACK_INT32 = struct.Struct("=i").pack
 
 
 def _try_build_ascii_regex(pat_str: str, pat_unicode: Any) -> re.Pattern[str] | None:
     """Derive a stdlib ``re`` ASCII-equivalent pattern when it splits all 128 ASCII chars identically."""
-    # Replace Unicode category escapes with exact ASCII ranges, tracking bracket depth for \s/\S.
-    replacements = (
-        (r"\p{Lu}", "A-Z"),
-        (r"\p{Ll}", "a-z"),
-        (r"\p{Lt}", ""),
-        (r"\p{Lm}", ""),
-        (r"\p{Lo}", ""),
-        (r"\p{M}", ""),
-        (r"\p{L}", "A-Za-z"),
-        (r"\p{N}", "0-9"),
-    )
-    ascii_str = pat_str
-    for src, dst in replacements:
-        ascii_str = ascii_str.replace(src, dst)
-    if r"\p{" in ascii_str or r"\P{" in ascii_str:
-        return None
-    # Expand \s and \S with Unicode's exact ASCII whitespace set (including 0x1c-0x1f).
+    prop_map = {
+        r"\p{Lu}": "A-Z",
+        r"\p{Ll}": "a-z",
+        r"\p{Lt}": "",
+        r"\p{Lm}": "",
+        r"\p{Lo}": "",
+        r"\p{M}": "",
+        r"\p{L}": "A-Za-z",
+        r"\p{N}": "0-9",
+    }
     ws_chars = r"\t\n\x0b\x0c\r\x1c-\x1f "
     out: list[str] = []
     in_class = False
     idx = 0
-    while idx < len(ascii_str):
-        ch = ascii_str[idx]
-        if ch == "\\" and idx + 1 < len(ascii_str):
-            nxt = ascii_str[idx + 1]
+    while idx < len(pat_str):
+        if pat_str.startswith((r"\p{", r"\P{"), idx):
+            end = pat_str.find("}", idx)
+            if end < 0:
+                return None
+            tok = pat_str[idx : end + 1]
+            dst = prop_map.get(tok)
+            if dst is None:
+                return None
+            if in_class:
+                out.append(dst)
+            else:
+                if not dst:
+                    return None
+                out.append(f"[{dst}]")
+            idx = end + 1
+            continue
+        ch = pat_str[idx]
+        if ch == "\\" and idx + 1 < len(pat_str):
+            nxt = pat_str[idx + 1]
             if nxt == "s":
                 out.append(ws_chars if in_class else f"[{ws_chars}]")
                 idx += 2
@@ -119,7 +135,7 @@ def _try_build_ascii_regex(pat_str: str, pat_unicode: Any) -> re.Pattern[str] | 
                 out.append(f"[^{ws_chars}]")
                 idx += 2
                 continue
-            out.append(ascii_str[idx : idx + 2])
+            out.append(pat_str[idx : idx + 2])
             idx += 2
             continue
         if ch == "[":
@@ -235,7 +251,7 @@ def _try_build_byte_level_bpe_plan(
         else None
     )
     common_prefix = os.path.commonprefix(added_tokens) if added_tokens else ""
-    added_prefix = common_prefix if len(common_prefix) >= 2 else None
+    added_prefix = common_prefix if common_prefix else None
 
     plan = _ByteLevelBpePlan(
         pat_unicode=pat_unicode,
@@ -312,9 +328,13 @@ def _extract_valid_text_column(dataset: Dataset, config: PreprocessingConfig, sp
     else:
         col = dataset.select_columns([config.text_field]).with_format("arrow")[:].column(config.text_field)
     if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
-        valid_mask = pc.and_(pc.is_valid(col), pc.greater(pc.utf8_length(col), 0))
-        valid_col = pc.filter(col, valid_mask)
-        kept_len = len(valid_col)
+        if col.null_count == 0 and (pc.min(pc.binary_length(col)).as_py() or 0) > 0:
+            valid_col = col
+            kept_len = original_len
+        else:
+            valid_mask = pc.and_(pc.is_valid(col), pc.greater(pc.binary_length(col), 0))
+            valid_col = pc.filter(col, valid_mask)
+            kept_len = len(valid_col)
     else:
         raw = col.to_pylist()
         kept = [value for value in raw if isinstance(value, str) and value]
@@ -346,14 +366,14 @@ def _encode_batch_with_plan(
     texts: list[str],
     rust_tok: tokenizers.Tokenizer,
     plan: _ByteLevelBpePlan,
-    word_cache: dict[str, tuple[int, ...]],
+    word_cache: dict[str, bytes],
     *,
     eos_id: int | None,
     append_eos: bool,
     truncate: bool,
     max_length: int,
 ) -> pa.Array:
-    """Batch-encode ``texts`` via C-regex + CPython set-diff/map lookup + HF BPE fallback."""
+    """Batch-encode ``texts`` via C-regex + packed-int32 word cache + zero-copy Arrow ``ListArray``."""
     findall_u = plan.pat_unicode.findall
     findall_a = plan.pat_ascii.findall if plan.pat_ascii is not None else findall_u
     added_re = plan.added_re
@@ -361,60 +381,72 @@ def _encode_batch_with_plan(
     added_prefix = plan.added_prefix
     needs_nfc = plan.needs_nfc
     nfc = unicodedata.normalize
+    bpe_tokenize = rust_tok.model.tokenize
+    ascii_trans = plan.ascii_trans
+    byte_to_char = plan.byte_to_char
 
-    n = len(texts)
-    pieces_per_doc: list[list[str] | None] = [None] * n
-    fallback_docs: list[tuple[int, list[int]]] = []
-    valid_pieces: list[list[str]] = []
+    pack_i = _PACK_INT32
+    eos_bytes = pack_i(eos_id) if (append_eos and eos_id is not None) else b""
+    cap_toks = (max_length - 1 if eos_bytes else max_length) if truncate else None
+    cap_bytes = cap_toks * 4 if cap_toks is not None else None
 
-    for idx, text in enumerate(texts):
+    join_bytes = b"".join
+    getitem = word_cache.__getitem__
+    chunks: list[bytes] = []
+    append_chunk = chunks.append
+    offsets = array.array("i", [0])
+    append_offset = offsets.append
+    offset = 0
+
+    for text in texts:
         if (
             added_search is not None
             and (added_prefix is None or added_prefix in text)
             and added_search(text) is not None
         ):
-            fallback_docs.append((idx, rust_tok.encode(text, add_special_tokens=False).ids))
-            continue
-        pieces = findall_a(text) if text.isascii() else findall_u(nfc("NFC", text) if needs_nfc else text)
-        pieces_per_doc[idx] = pieces
-        valid_pieces.append(pieces)
-
-    if valid_pieces:
-        unseen = set().union(*valid_pieces) - word_cache.keys()
-        if unseen:
-            bpe_tokenize = rust_tok.model.tokenize
-            ascii_trans = plan.ascii_trans
-            byte_to_char = plan.byte_to_char
-            for piece in unseen:
-                mapped = (
-                    piece.translate(ascii_trans)
-                    if piece.isascii()
-                    else "".join(byte_to_char[b] for b in piece.encode("utf-8"))
-                )
-                word_cache[piece] = tuple(tok.id for tok in bpe_tokenize(mapped))
-
-    from_iter = itertools.chain.from_iterable
-    getitem = word_cache.__getitem__
-    add_eos = append_eos and eos_id is not None
-    cap = (max_length - 1 if add_eos else max_length) if truncate else None
-
-    rows: list[list[int]] = [None] * n  # type: ignore[list-item]
-    for idx, pieces in enumerate(pieces_per_doc):
-        if pieces is not None:
-            ids = list(from_iter(map(getitem, pieces)))
-            if cap is not None and len(ids) > cap:
-                del ids[cap:]
-            if add_eos:
+            ids = rust_tok.encode(text, add_special_tokens=False).ids
+            if cap_toks is not None and len(ids) > cap_toks:
+                del ids[cap_toks:]
+            if eos_bytes:
                 ids.append(eos_id)
-            rows[idx] = ids
-    for idx, ids in fallback_docs:
-        if cap is not None and len(ids) > cap:
-            del ids[cap:]
-        if add_eos:
-            ids.append(eos_id)
-        rows[idx] = ids
+            chunk = array.array("i", ids).tobytes()
+            append_chunk(chunk)
+            offset += len(ids)
+            append_offset(offset)
+            continue
 
-    return pa.array(rows, type=pa.list_(pa.int32()))
+        pieces = findall_a(text) if text.isascii() else findall_u(nfc("NFC", text) if needs_nfc else text)
+        try:
+            chunk = join_bytes(map(getitem, pieces))
+        except KeyError:
+            for piece in pieces:
+                if piece not in word_cache:
+                    mapped = (
+                        piece.translate(ascii_trans)
+                        if piece.isascii()
+                        else "".join(byte_to_char[b] for b in piece.encode("utf-8"))
+                    )
+                    toks = bpe_tokenize(mapped)
+                    word_cache[piece] = (
+                        pack_i(toks[0].id) if len(toks) == 1 else array.array("i", (tok.id for tok in toks)).tobytes()
+                    )
+            chunk = join_bytes(map(getitem, pieces))
+
+        if cap_bytes is not None and len(chunk) > cap_bytes:
+            chunk = chunk[:cap_bytes]
+        if eos_bytes:
+            append_chunk(chunk)
+            append_chunk(eos_bytes)
+            offset += (len(chunk) >> 2) + 1
+        else:
+            append_chunk(chunk)
+            offset += len(chunk) >> 2
+        append_offset(offset)
+
+    flat_bytes = join_bytes(chunks)
+    values = pa.Array.from_buffers(pa.int32(), offset, [None, pa.py_buffer(flat_bytes)])
+    offsets_arr = pa.Array.from_buffers(pa.int32(), len(offsets), [None, pa.py_buffer(offsets.tobytes())])
+    return pa.ListArray.from_arrays(offsets_arr, values)
 
 
 def _encode_batch_with_rust(
@@ -446,7 +478,7 @@ def _encode_batch(
     texts: list[str],
     rust_tok: tokenizers.Tokenizer,
     plan: _ByteLevelBpePlan | None,
-    word_cache: dict[str, tuple[int, ...]],
+    word_cache: dict[str, bytes],
     *,
     eos_id: int | None,
     append_eos: bool,
@@ -496,17 +528,19 @@ def _worker_pack_dynamic(_worker_id: int) -> list[tuple[int, str | bytes, int]]:
     packer: Callable[[pa.Table, int], pa.Table] = _fork_state["packer"]
     split_output_dir: str | None = _fork_state["split_output_dir"]
     counter = _fork_state["counter"]
-    num_batches: int = _fork_state["num_batches"]
+    batch_order: list[int] = _fork_state["batch_order"]
+    num_batches = len(batch_order)
     total_rows = len(col)
 
-    word_cache: dict[str, tuple[int, ...]] = {}
+    word_cache: dict[str, bytes] = {}
     outputs: list[tuple[int, str | bytes, int]] = []
     while True:
         with counter.get_lock():
-            batch_idx = counter.value
-            counter.value = batch_idx + 1
-        if batch_idx >= num_batches:
+            slot = counter.value
+            counter.value = slot + 1
+        if slot >= num_batches:
             break
+        batch_idx = batch_order[slot]
         start = batch_idx * PACK_BATCH_ROWS
         length = min(PACK_BATCH_ROWS, total_rows - start)
         texts = col.slice(start, length).to_pylist()
@@ -542,17 +576,19 @@ def _worker_tokenize_dynamic(_worker_id: int) -> list[tuple[int, bytes]]:
     truncate: bool = _fork_state["truncate"]
     max_length: int = _fork_state["max_length"]
     counter = _fork_state["counter"]
-    num_batches: int = _fork_state["num_batches"]
+    batch_order: list[int] = _fork_state["batch_order"]
+    num_batches = len(batch_order)
     total_rows = len(col)
 
-    word_cache: dict[str, tuple[int, ...]] = {}
+    word_cache: dict[str, bytes] = {}
     outputs: list[tuple[int, bytes]] = []
     while True:
         with counter.get_lock():
-            batch_idx = counter.value
-            counter.value = batch_idx + 1
-        if batch_idx >= num_batches:
+            slot = counter.value
+            counter.value = slot + 1
+        if slot >= num_batches:
             break
+        batch_idx = batch_order[slot]
         start = batch_idx * PACK_BATCH_ROWS
         length = min(PACK_BATCH_ROWS, total_rows - start)
         texts = col.slice(start, length).to_pylist()
@@ -573,15 +609,41 @@ def _worker_tokenize_dynamic(_worker_id: int) -> list[tuple[int, bytes]]:
     return outputs
 
 
+def _parse_tokenizer_header_spec(raw_str: str) -> dict[str, Any]:
+    """Parse tokenizer metadata without deserializing large BPE ``vocab``/``merges`` tables when possible."""
+    vocab_idx = raw_str.find('"vocab":')
+    if vocab_idx > 0:
+        try:
+            spec = orjson.loads(raw_str[:vocab_idx] + '"vocab":{},"merges":[]}}')
+            if isinstance(spec, dict) and "model" in spec:
+                return spec
+        except orjson.JSONDecodeError:
+            pass
+    return orjson.loads(raw_str)
+
+
 def _prepare_tokenizer_plan(tokenizer: PreTrainedTokenizerBase) -> tuple[tokenizers.Tokenizer, _ByteLevelBpePlan | None]:
     """Return ``(rust_tokenizer, byte_level_plan)``; falls back to enlarged BPE cache if no fast plan applies."""
     backend = tokenizer.backend_tokenizer
     raw_str = backend.to_str()
-    spec = orjson.loads(raw_str)
-    plan = _try_build_byte_level_bpe_plan(backend, spec)
+    header_spec = _parse_tokenizer_header_spec(raw_str)
+    plan = _try_build_byte_level_bpe_plan(backend, header_spec)
     if plan is not None:
         return backend, plan
-    return _build_cached_rust_tokenizer(backend, spec, raw_str), None
+    return _build_cached_rust_tokenizer(backend, orjson.loads(raw_str), raw_str), None
+
+
+def _compute_lpt_batch_order(col: pa.ChunkedArray, num_batches: int) -> list[int]:
+    """Order ``PACK_BATCH_ROWS`` batches longest-first by total UTF-8 byte length to reduce tail imbalance."""
+    if num_batches <= 1 or not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
+        return list(range(num_batches))
+    lengths = pc.binary_length(col).combine_chunks().to_numpy(zero_copy_only=False)
+    total_rows = len(lengths)
+    return sorted(
+        range(num_batches),
+        key=lambda bi: int(lengths[bi * PACK_BATCH_ROWS : min(total_rows, (bi + 1) * PACK_BATCH_ROWS)].sum()),
+        reverse=True,
+    )
 
 
 def _write_hf_split_metadata(
@@ -608,23 +670,73 @@ def _write_hf_split_metadata(
 
 
 def _run_dynamic_workers(worker_fn: Callable[[int], Any], workers: int, state: dict[str, Any]) -> list[Any]:
-    """Execute ``worker_fn`` across ``workers`` COW-forked processes, reaping every child cleanly."""
+    """Execute ``worker_fn`` across ``workers`` COW-forked children over pipes, reaping every child cleanly."""
     _fork_state.clear()
     _fork_state.update(state)
+    pids: list[int] = []
+    buffers: dict[int, bytearray] = {}
+    selector = selectors.DefaultSelector()
     try:
-        ctx = mp.get_context("fork")
-        pool = ctx.Pool(processes=workers, initializer=_init_fork_worker)
-        try:
-            nested = pool.map(worker_fn, range(workers))
-            pool.close()
-        except BaseException:
-            pool.terminate()
-            raise
-        finally:
-            pool.join()
+        for worker_id in range(workers):
+            r_fd, w_fd = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.close(r_fd)
+                for parent_fd in buffers:
+                    os.close(parent_fd)
+                try:
+                    _init_fork_worker()
+                    payload = pickle.dumps(("ok", worker_fn(worker_id)), protocol=pickle.HIGHEST_PROTOCOL)
+                except BaseException as exc:
+                    payload = pickle.dumps(
+                        ("err", f"{type(exc).__name__}: {exc}"), protocol=pickle.HIGHEST_PROTOCOL
+                    )
+                try:
+                    with os.fdopen(w_fd, "wb") as handle:
+                        handle.write(payload)
+                finally:
+                    os._exit(0)
+            os.close(w_fd)
+            pids.append(pid)
+            buffers[r_fd] = bytearray()
+            selector.register(r_fd, selectors.EVENT_READ)
+
+        while selector.get_map():
+            for key, _ in selector.select():
+                fd = key.fileobj
+                assert isinstance(fd, int)
+                chunk = os.read(fd, 1 << 20)
+                if chunk:
+                    buffers[fd].extend(chunk)
+                else:
+                    selector.unregister(fd)
+                    os.close(fd)
+    except BaseException:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        for key in list(selector.get_map().values()):
+            fd = key.fileobj
+            selector.unregister(fd)
+            if isinstance(fd, int):
+                os.close(fd)
+        raise
     finally:
+        selector.close()
+        for pid in pids:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, 0)
         _fork_state.clear()
-    return [item for sublist in nested for item in sublist]
+
+    merged: list[Any] = []
+    for raw in buffers.values():
+        if not raw:
+            raise RuntimeError("A forked text-bake worker exited without returning its shard list.")
+        status, value = pickle.loads(raw)
+        if status != "ok":
+            raise RuntimeError(f"Forked text-bake worker failed: {value}")
+        merged.extend(value)
+    return merged
 
 
 def tokenize_and_pack_text_split(
@@ -662,8 +774,8 @@ def tokenize_and_pack_text_split(
             "max_length": config.max_length,
             "packer": packer,
             "split_output_dir": split_output_dir,
-            "counter": mp.Value("i", 0),
-            "num_batches": num_batches,
+            "counter": mp.Value(ctypes.c_int, 0),
+            "batch_order": _compute_lpt_batch_order(col, num_batches),
         }
 
         if use_fork:
@@ -723,8 +835,8 @@ def tokenize_text_split(
             "append_eos": config.append_eos,
             "truncate": not config.pack_sequences,
             "max_length": config.max_length,
-            "counter": mp.Value("i", 0),
-            "num_batches": num_batches,
+            "counter": mp.Value(ctypes.c_int, 0),
+            "batch_order": _compute_lpt_batch_order(col, num_batches),
         }
 
         if use_fork:
