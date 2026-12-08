@@ -19,27 +19,24 @@ from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import FusedHeadLossUnavailable, fused_head_loss
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.adaptive_checkpointing import adapt_checkpointing_for_batch
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
-from halo.models.head_transform import IDENTITY_HEAD_TRANSFORM, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
-from halo.models.moe.config_fields import require_router_aux_loss_coef
+from halo.models.moe.config_fields import has_routed_experts, require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
 from halo.models.peft_fast_lora import install_fast_lora_forwards
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from halo.trainers.head_projection import resolve_output_embedding
-from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, ProjectedModel
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
 
-_CHUNKED_SFT_HEAD = env_flag("HALO_CHUNKED_SFT_HEAD", True)
-_CHUNKED_SFT_MIN_VOCAB = 65_536
+# Row counts the fused head loss is warmed at: Triton keys an integer argument on its divisibility by 16.
+_WARM_ROWS = (16, 17)
 _CTOR_POSITIONS = resolve_ctor_positions(SFTTrainer, "model", "args", "data_collator", "train_dataset")
 
 
@@ -141,6 +138,8 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # ``(backbone, fused CE)`` when the training loss skips the logits; set at construction.
+    _fused_head_loss = None
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -158,7 +157,10 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
         self._configure_distributed_modes()
-        install_fast_lora_forwards(self.model)
+        # Only on this class's own loss: a subclass's loss is validated with neither path.
+        if type(self).compute_loss is DistributedSFTTrainer.compute_loss and isinstance(self.model, torch.nn.Module):
+            install_fast_lora_forwards(self.model)
+            self._fused_head_loss = self._resolve_fused_head_loss()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
@@ -177,10 +179,8 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
         if cp_shard is not None:
             # No num_items_in_batch: per-token loss scaling is wrong under CP.
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
-        elif self._can_use_chunked_sft_head(model, inputs, labels, prediction_loss_only):
-            if self.args.gradient_checkpointing and model.training and self.accelerator.num_processes == 1:
-                adapt_checkpointing_for_batch(model, inputs["input_ids"])
-            loss, outputs = self._compute_chunked_sft_loss(model, inputs, labels, num_items_in_batch)
+        elif self._uses_fused_head_loss(model, inputs, labels):
+            loss, outputs = self._compute_fused_head_loss(model, inputs, labels, num_items_in_batch)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
@@ -195,128 +195,87 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
         )
         return (loss, outputs) if return_outputs else loss
 
-    def _resolve_chunked_sft_head(self, model) -> ProjectedModel | None:
-        """Resolve and cache ``ProjectedModel`` for large-vocab / head-transform models when chunked SFT applies."""
-        cache = getattr(self, "_chunked_sft_heads", None)
-        if cache is None:
-            cache = self._chunked_sft_heads = {}
-        base = base_transformers_model(model)
-        key = id(base)
-        if key in cache:
-            return cache[key]
-        projected: ProjectedModel | None = None
-        try:
-            backbone = hidden_state_backbone(base)
-            if backbone is not None and backbone is not base:
-                transform = resolve_head_transform(base)
-                output_embedding = resolve_output_embedding(base, transform)
-                vocab_size = output_embedding.linear.weight.shape[0]
-                if vocab_size >= _CHUNKED_SFT_MIN_VOCAB or transform != IDENTITY_HEAD_TRANSFORM:
-                    projected = ProjectedModel(backbone, output_embedding)
-        except (TypeError, ValueError, AttributeError):
-            projected = None
-        cache[key] = projected
-        return projected
+    def _resolve_fused_head_loss(self):
+        """``(backbone, fused CE)`` where the training loss can come from the backbone's last hidden state through
+        Liger's fused linear cross-entropy on the supervised positions alone, with no ``[tokens, vocab]`` logits: one
+        process, a dense model, the plain ``nll`` loss and nothing that reads logits, the router aux loss or the MTP
+        term. Else ``None``, with the reason logged once. Warms the kernels it will run."""
+        args = self.args
+        base = base_transformers_model(self.model)
+        refusals = {
+            "HALO_FUSED_SFT_HEAD_LOSS=0": not env_flag("HALO_FUSED_SFT_HEAD_LOSS", True),
+            "use_liger_kernel fuses the loss already": args.use_liger_kernel,
+            f"loss_type {args.loss_type!r}": args.loss_type != "nll",
+            "more than one process": self.accelerator.num_processes > 1 or args.n_gpu > 1,
+            "a routed-expert model, whose forward adds the router aux loss": has_routed_experts(base.config),
+            "mtp_loss_weight": bool(getattr(args, "mtp_loss_weight", 0)),
+            "a label smoother or compute_loss_func": self.label_smoother is not None
+            or self.compute_loss_func is not None,
+            "a subclass whose loss reads the logits": self.LOSS_READS_LOGITS or self.aux_loss_enabled,
+        }
+        refused = [reason for reason, applies in refusals.items() if applies]
+        backbone = hidden_state_backbone(base)
+        if not refused and (backbone is None or backbone is base):
+            refused.append(f"{type(base).__name__} has no separate backbone")
+        if not refused:
+            try:
+                fused = fused_head_loss(base)
+            except FusedHeadLossUnavailable as error:
+                refused.append(str(error))
+        if refused:
+            logger.info(f"SFT loss runs on full logits: {'; '.join(refused)}")
+            return None
+        head = base.get_output_embeddings()
+        frozen = not head.weight.requires_grad
+        if head.weight.is_cuda:
+            with torch.enable_grad():
+                self._warm_fused_head_loss(fused, head, frozen)
+        logger.info("SFT loss runs on the supervised positions through the fused head loss")
+        return backbone, functools.partial(fused, frozen_head=frozen)
 
-    def _can_use_chunked_sft_head(self, model, inputs, labels, prediction_loss_only: bool | None) -> bool:
-        """True when active-token chunked head cross-entropy can replace full ``[B, S, V]`` logits without loss of
-        fidelity or needed eval outputs."""
-        if (
-            not _CHUNKED_SFT_HEAD
-            or self.args.use_liger_kernel
-            or self.args.loss_type != "nll"
-            or labels is None
-            or self.label_smoother is not None
-            or self.compute_loss_func is not None
-            or self.aux_loss_enabled
-            or self.LOSS_READS_LOGITS
-        ):
-            return False
-        input_ids = inputs.get("input_ids")
-        if input_ids is None or not input_ids.is_cuda:
-            return False
-        if not self.model.training and (
-            self.compute_metrics is not None
-            or self.preprocess_logits_for_metrics is not None
-            or prediction_loss_only is False
-        ):
-            return False
-        peft_cfg = getattr(model, "peft_config", None)
-        if isinstance(peft_cfg, dict) and any(getattr(cfg, "peft_type", None) != "LORA" for cfg in peft_cfg.values()):
-            return False
-        projected = self._resolve_chunked_sft_head(model)
-        if projected is None:
-            return False
-        return not (
-            ("pixel_values" in inputs or "pixel_values_videos" in inputs)
-            and "pixel_values" not in inspect.signature(projected.backbone.forward).parameters
+    @staticmethod
+    def _warm_fused_head_loss(fused, head, frozen: bool) -> None:
+        for rows in _WARM_ROWS:
+            hidden = torch.zeros(rows, head.in_features, dtype=head.weight.dtype, device=head.weight.device)
+            hidden.requires_grad_(True)
+            targets = torch.zeros(rows, dtype=torch.long, device=head.weight.device)
+            ce_sum, _ = fused(hidden, targets, frozen_head=frozen)
+            torch.autograd.grad(ce_sum, hidden)
+
+    def _uses_fused_head_loss(self, model, inputs, labels) -> bool:
+        """Training batches only: eval keeps the logits its metrics and ``prediction_step`` read, and a tree plan,
+        image inputs or rows off the GPU keep the stock forward."""
+        return (
+            self._fused_head_loss is not None
+            and model.training
+            and labels is not None
+            and TREE_ATTENTION_KEY not in inputs
+            and not any(key.startswith("pixel_values") for key in inputs)
+            and inputs["input_ids"].is_cuda
         )
 
-    def _compute_chunked_sft_loss(self, model, inputs, labels, num_items_in_batch):
-        """Backbone forward -> filter active (non-ignored) targets -> dual-chunked ``HeadTransform`` cross-entropy."""
-        projected = self._resolve_chunked_sft_head(model)
-        assert projected is not None
-        backbone_inputs = {k: v for k, v in inputs.items() if k not in ("labels", "logits_to_keep")}
-        unwrapped = self.accelerator.unwrap_model(model)
+    def _compute_fused_head_loss(self, model, inputs, labels, num_items_in_batch):
+        """The backbone forward, then the fused head loss over the supervised positions, normalized as the model's own
+        loss is: by ``num_items_in_batch`` when the model takes it, else by the supervised count."""
+        backbone, fused = self._fused_head_loss
+        backbone_inputs = {key: value for key, value in inputs.items() if key not in ("labels", "logits_to_keep")}
         hidden = self._redirect_hidden_state_forward(
             model,
-            unwrapped,
-            functools.partial(self._backbone_last_hidden_state, projected.backbone),
+            self.accelerator.unwrap_model(model),
+            functools.partial(self._backbone_last_hidden_state, backbone),
             **backbone_inputs,
         )
-        shift_hidden = hidden[:, :-1, :].reshape(-1, hidden.shape[-1])
         shift_labels = labels[:, 1:].reshape(-1)
-        active = (shift_labels != LABEL_IGNORE_INDEX).nonzero(as_tuple=True)[0]
-        if active.numel() == 0:
+        supervised = (shift_labels != LABEL_IGNORE_INDEX).nonzero(as_tuple=True)[0]
+        if supervised.numel() == 0:
             loss = hidden.sum() * 0.0
-            return loss, SimpleNamespace(loss=loss, logits=None)
-
-        active_hidden = shift_hidden.index_select(0, active)
-        active_targets = shift_labels.index_select(0, active)
-
-        fused_ce = self._resolve_fused_sft_head_loss(model)
-        token_accuracy = None
-        if fused_ce is not None:
-            head_weight = projected.head.linear.weight
-            ce_sum, predicted = fused_ce(active_hidden, active_targets, frozen_head=not head_weight.requires_grad)
-            token_accuracy = (predicted == active_targets).float().mean()
-            nll_sum = ce_sum
-        else:
-            projector = projected.head.projector()
-            logps, _ = projector.logprobs(
-                projector.head_inputs(active_hidden, dropout=model.training),
-                active_targets,
-                temperature=1.0,
-                compute_entropy=False,
-            )
-            nll_sum = -logps.sum()
-
-        if num_items_in_batch is not None and self.model_accepts_loss_kwargs:
-            loss = nll_sum / num_items_in_batch
-            if self.args.average_tokens_across_devices:
-                scale = (
-                    self.args.n_gpu
-                    if self.args.n_gpu > 1
-                    else self.accelerator.num_processes // self.get_tp_size()
-                )
-                loss = loss * scale
-        else:
-            loss = nll_sum / active_targets.numel()
-        return loss, SimpleNamespace(loss=loss, logits=None, token_accuracy=token_accuracy)
-
-    def _resolve_fused_sft_head_loss(self, model):
-        """Cached single-pass Liger FLCE scorer for ``model``'s head, or ``None`` when unavailable."""
-        cache = getattr(self, "_fused_sft_head_losses", None)
-        if cache is None:
-            cache = self._fused_sft_head_losses = {}
-        base = base_transformers_model(model)
-        key = id(base)
-        if key not in cache:
-            try:
-                cache[key] = fused_head_loss(base)
-            except FusedHeadLossUnavailable:
-                cache[key] = None
-        return cache[key]
+            return loss, SimpleNamespace(loss=loss, logits=None, token_accuracy=None)
+        targets = shift_labels.index_select(0, supervised)
+        ce_sum, predicted = fused(hidden[:, :-1].reshape(-1, hidden.shape[-1]).index_select(0, supervised), targets)
+        normalizer = num_items_in_batch if num_items_in_batch is not None and self.model_accepts_loss_kwargs else None
+        loss = ce_sum / (targets.numel() if normalizer is None else normalizer)
+        accuracy = (predicted == targets).float().mean()
+        return loss, SimpleNamespace(loss=loss, logits=None, token_accuracy=accuracy)
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

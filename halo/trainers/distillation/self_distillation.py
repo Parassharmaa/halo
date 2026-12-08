@@ -32,7 +32,7 @@ from halo.trainers.distillation.divergences import (
 )
 from halo.trainers.distillation.opd_term import OPDTermMixin, privileged_teacher_pass
 from halo.trainers.full_logits_memory import LogitsWidth, warn_if_full_logits_large
-from halo.trainers.hidden_state_forward import HiddenStateForwardMixin, ProjectedModel, reject_metrics_reading_logits
+from halo.trainers.hidden_state_forward import ProjectedModel, reject_metrics_reading_logits
 from halo.trainers.loop.evaluation import split_rows_head
 from halo.trainers.metrics.stored_metrics import StoredMetricsMixin
 from halo.trainers.sft import DistributedSFTTrainer
@@ -100,9 +100,7 @@ def _find_image_path_dropout(composite: torch.nn.Module, vision_config) -> str |
     )
 
 
-class DistributedSelfDistillationTrainer(
-    HiddenStateForwardMixin, OPDTermMixin, StoredMetricsMixin, DistributedSFTTrainer
-):
+class DistributedSelfDistillationTrainer(OPDTermMixin, StoredMetricsMixin, DistributedSFTTrainer):
     SUPPORTS_CP = False  # privileged teacher uses a separate, longer sequence
     SUPPORTS_LOWP_PRECISION = False
     # Unlike the SFT parent's CP-only opt-out, the SDPG objective is its own mean on every axis.

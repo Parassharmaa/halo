@@ -1,0 +1,263 @@
+#!/usr/bin/env python
+"""Muse Glimmer's fused decoder forwards and the tensor-core LoRA linear compute the stock model's loss and gradients.
+
+``apply_muse_glimmer_patches`` swaps the centered and weightless norms, the rotary, the SwiGLU and the attention's
+query scale and output gate; ``install_fast_lora_forwards`` runs each adapter's two GEMMs in the activation dtype.
+Both are checked on a tiny model of the release's layout against the stock model built from the same weights: in
+fp32 the swap must match to round-off, and in bf16 its error against the fp32 stock model must stay within a small
+multiple of the stock bf16 model's own error, since two correct bf16 implementations already differ. A norm with the
+wrong offset, a gate on the wrong operand or a LoRA gradient scaled twice moves the loss or a gradient far past the
+bounds below. The stock references run before the patch, which rebinds the classes for the rest of the process.
+
+    torchrun --nproc_per_node=1 tests/gpu/kernels/test_muse_glimmer_kernels.py
+"""
+
+from __future__ import annotations
+
+import functools
+import statistics
+from types import SimpleNamespace
+
+import torch
+from peft import LoraConfig, get_peft_model
+
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.finalization import finalize_loaded_model
+from halo.model_loading.liger.cross_entropy import fused_head_loss
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
+from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.peft_fast_lora import install_fast_lora_forwards
+from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
+from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import cos_sim, fro_rel_err
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+
+SEED = 0
+BATCH, SEQ = 2, 96
+LORA_TARGETS = (
+    r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+)
+
+FP32_LOSS_RTOL = 1e-4
+FP32_GRAD_COS_MIN = 0.9999
+FP32_GRAD_NORM_RTOL = 2e-2
+# The swap's bf16 error against the fp32 stock model, relative to the stock bf16 model's own error.
+BF16_LOSS_ERROR_RATIO_MAX = 3.0
+BF16_MEDIAN_GRAD_ERROR_RATIO_MAX = 2.0
+BF16_ERROR_FLOOR = 5e-3
+# One LoRA linear in bf16 against its fp64 value. The output and the input gradient round to bf16 once, as PEFT's do
+# (unit round-off 2^-8). The A and B gradients, which PEFT computes in fp32 (~2e-7 here), go through two-term bf16
+# splits, good to about 2^-16; plain bf16 adapter GEMMs leave them near 2.4e-3. A dropped or doubled scaling, or a
+# transposed adapter, is off by order 1.
+LAYER_TOKENS, LAYER_IN, LAYER_OUT, LAYER_RANK = 512, 256, 384, 16
+FAST_LORA_LAYER_REL_MAX = 1.5e-2
+FAST_LORA_ADAPTER_GRAD_REL_MAX = 1e-4
+
+
+def _loss_and_grads(model, input_ids) -> tuple[float, dict[str, torch.Tensor]]:
+    model.zero_grad(set_to_none=True)
+    out = model(input_ids=input_ids, labels=input_ids)
+    out.loss.backward()
+    grads = {n: p.grad.detach().float().cpu() for n, p in model.named_parameters() if p.grad is not None}
+    return out.loss.item(), grads
+
+
+class _FusedHeadLossCaller(HiddenStateForwardMixin):
+    """The trainer's fused head loss on a bare model: the attributes ``_compute_fused_head_loss`` reads."""
+
+    model_accepts_loss_kwargs = True
+    accelerator = SimpleNamespace(unwrap_model=lambda model: model)
+    _compute_fused_head_loss = DistributedSFTTrainer._compute_fused_head_loss
+
+    def __init__(self, model):
+        self._fused_head_loss = (
+            hidden_state_backbone(model),
+            functools.partial(fused_head_loss(model), frozen_head=False),
+        )
+
+
+def _fused_head_loss_and_grads(model, input_ids, labels) -> tuple[float, dict[str, torch.Tensor]]:
+    model.zero_grad(set_to_none=True)
+    items = (labels[:, 1:] != LABEL_IGNORE_INDEX).sum()
+    loss, _ = _FusedHeadLossCaller(model)._compute_fused_head_loss(model, {"input_ids": input_ids}, labels, items)
+    loss.backward()
+    grads = {n: p.grad.detach().float().cpu() for n, p in model.named_parameters() if p.grad is not None}
+    return loss.item(), grads
+
+
+def _model(state: dict, dtype: torch.dtype):
+    torch.manual_seed(SEED)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"])
+    model.config._attn_implementation = model.config.get_text_config()._attn_implementation = "sdpa"
+    model.load_state_dict(state)
+    finalize_loaded_model(model)
+    return model.cuda().to(dtype).train()
+
+
+def _lora_model(state: dict, dtype: torch.dtype):
+    """The model at ``dtype`` with fp32 adapters (PEFT's default cast), A and B both random so every gradient flows."""
+    torch.manual_seed(SEED + 1)
+    peft = get_peft_model(
+        _model(state, dtype),
+        LoraConfig(r=8, lora_alpha=16, target_modules=LORA_TARGETS, lora_dropout=0.0, init_lora_weights=False),
+    )
+    for name, param in peft.named_parameters():
+        if "lora_" in name:
+            param.data = param.data.float()
+    return peft
+
+
+def _compare(label: str, ref: tuple, stock16: tuple, got32: tuple | None, got16: tuple) -> dict:
+    ref_loss, ref_grads = ref
+    result = {"label": label, "ref_loss": ref_loss, "stock16_loss": stock16[0], "loss16": got16[0], "grads": {}}
+    if got32 is not None:
+        result["loss32"] = got32[0]
+    for name, want in ref_grads.items():
+        entry = {
+            "rel16": fro_rel_err(got16[1][name], want),
+            "stock_rel16": fro_rel_err(stock16[1][name], want),
+        }
+        if got32 is not None:
+            got = got32[1][name]
+            entry["cos32"] = cos_sim(got, want, label=f"{label} fp32 grad {name}")
+            entry["norm_rel32"] = (
+                abs(got.double().norm().item() - want.double().norm().item()) / want.double().norm().item()
+            )
+        result["grads"][name] = entry
+    result["missing"] = sorted(set(ref_grads) ^ set(got16[1]))
+    return result
+
+
+def check_matches_the_stock_model(result: dict) -> None:
+    label = result["label"]
+    assert result["grads"], f"{label}: no gradient compared, the check would prove nothing"
+    assert not result["missing"], f"{label}: gradient sets differ {result['missing']}"
+    if "loss32" in result:
+        loss_rel = abs(result["loss32"] - result["ref_loss"]) / abs(result["ref_loss"])
+        assert loss_rel < FP32_LOSS_RTOL, f"{label}: fp32 loss {result['loss32']} vs stock {result['ref_loss']}"
+        for name, entry in result["grads"].items():
+            assert entry["cos32"] > FP32_GRAD_COS_MIN, f"{label}: fp32 grad {name} cos {entry['cos32']:.6f}"
+            assert entry["norm_rel32"] < FP32_GRAD_NORM_RTOL, (
+                f"{label}: fp32 grad {name} norm off {entry['norm_rel32']:.2e}"
+            )
+    swap_err = abs(result["loss16"] - result["ref_loss"])
+    stock_err = abs(result["stock16_loss"] - result["ref_loss"])
+    assert swap_err <= BF16_LOSS_ERROR_RATIO_MAX * stock_err + 1e-3 * abs(result["ref_loss"]), (
+        f"{label}: bf16 loss error {swap_err:.2e} vs stock bf16 {stock_err:.2e}"
+    )
+    swap_median = statistics.median(e["rel16"] for e in result["grads"].values())
+    stock_median = statistics.median(e["stock_rel16"] for e in result["grads"].values())
+    assert swap_median <= BF16_MEDIAN_GRAD_ERROR_RATIO_MAX * stock_median + BF16_ERROR_FLOOR, (
+        f"{label}: bf16 median gradient error {swap_median:.3e} vs stock bf16 {stock_median:.3e}"
+    )
+
+
+def _lora_layer_errors() -> dict[str, dict[str, float]]:
+    """Relative error of the output and of the input, A and B gradients of one bf16 LoRA linear with fp32 adapters,
+    PEFT's forward and the fast one, each against the fp64 value of the same function."""
+    generator = torch.Generator().manual_seed(SEED)
+    weight = torch.randn(LAYER_OUT, LAYER_IN, generator=generator) / LAYER_IN**0.5
+    lora_a = torch.randn(LAYER_RANK, LAYER_IN, generator=generator) / LAYER_IN**0.5
+    lora_b = torch.randn(LAYER_OUT, LAYER_RANK, generator=generator) / LAYER_RANK**0.5
+    x = torch.randn(LAYER_TOKENS, LAYER_IN, generator=generator).bfloat16()
+    grad_out = torch.randn(LAYER_TOKENS, LAYER_OUT, generator=generator).bfloat16()
+    scaling = 2.0
+
+    def reference() -> dict[str, torch.Tensor]:
+        xs, a, b = (t.double().requires_grad_(True) for t in (x, lora_a, lora_b))
+        out = xs @ weight.bfloat16().double().t() + scaling * (xs @ a.t()) @ b.t()
+        out.backward(grad_out.double())
+        return {"out": out.detach(), "x": xs.grad, "A": a.grad, "B": b.grad}
+
+    def layer(fast: bool) -> dict[str, torch.Tensor]:
+        base = torch.nn.Sequential(torch.nn.Linear(LAYER_IN, LAYER_OUT, bias=False))
+        base[0].weight.data = weight.clone()
+        model = get_peft_model(
+            base, LoraConfig(r=LAYER_RANK, lora_alpha=scaling * LAYER_RANK, target_modules=["0"], lora_dropout=0.0)
+        ).cuda()
+        model.base_model.model[0].base_layer.weight.data = weight.bfloat16().cuda()
+        module = model.base_model.model[0]
+        module.lora_A["default"].weight.data = lora_a.cuda()
+        module.lora_B["default"].weight.data = lora_b.cuda()
+        if fast and install_fast_lora_forwards(model) != 1:
+            raise AssertionError("the LoRA linear did not take the fast forward")
+        xs = x.cuda().requires_grad_(True)
+        out = module(xs)
+        out.backward(grad_out.cuda())
+        grads = {"A": module.lora_A["default"].weight.grad, "B": module.lora_B["default"].weight.grad}
+        return {"out": out.detach(), "x": xs.grad, **grads}
+
+    want = reference()
+    return {
+        label: {k: fro_rel_err(got[k].double().cpu(), want[k]) for k in want}
+        for label, got in (("peft", layer(False)), ("fast", layer(True)))
+    }
+
+
+def check_fast_lora_layer(errors: dict[str, dict[str, float]]) -> None:
+    for name, err in errors["fast"].items():
+        bound = FAST_LORA_ADAPTER_GRAD_REL_MAX if name in ("A", "B") else FAST_LORA_LAYER_REL_MAX
+        assert err < bound, f"fast LoRA {name} off its fp64 value by {err:.2e} (PEFT {errors['peft'][name]:.2e})"
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+@gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
+def run(ctx) -> dict:
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(SEED)
+    base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float()
+    state = {k: v.clone() for k, v in base.state_dict().items()}
+    vocab = base.config.get_text_config().vocab_size
+    input_ids = torch.randint(0, vocab, (BATCH, SEQ), generator=torch.Generator().manual_seed(SEED)).cuda()
+
+    stock = {dtype: _loss_and_grads(_model(state, dtype), input_ids) for dtype in (torch.float32, torch.bfloat16)}
+    lora_ref = _loss_and_grads(_lora_model(state, torch.float32), input_ids)
+    lora_stock16 = _loss_and_grads(_lora_model(state, torch.bfloat16), input_ids)
+
+    # The model's own loss over half-masked labels, against the trainer's backbone forward and fused head loss.
+    labels = input_ids.clone()
+    labels[:, : SEQ // 2] = LABEL_IGNORE_INDEX
+    masked = _model(state, torch.float32)
+    masked.zero_grad(set_to_none=True)
+    out = masked(input_ids=input_ids, labels=labels)
+    out.loss.backward()
+    model_loss = (
+        out.loss.item(),
+        {n: p.grad.detach().float().cpu() for n, p in masked.named_parameters() if p.grad is not None},
+    )
+    head_loss = _fused_head_loss_and_grads(_model(state, torch.float32), input_ids, labels)
+
+    fast = _lora_model(state, torch.bfloat16)
+    patched = install_fast_lora_forwards(fast)
+    lora_fast16 = _loss_and_grads(fast, input_ids)
+    del fast
+
+    apply_muse_glimmer_patches()
+    swapped = {dtype: _loss_and_grads(_model(state, dtype), input_ids) for dtype in (torch.float32, torch.bfloat16)}
+
+    checks: dict[str, bool] = {}
+    decoder = _compare(
+        "decoder swap", stock[torch.float32], stock[torch.bfloat16], swapped[torch.float32], swapped[torch.bfloat16]
+    )
+    record_check(checks, "decoder_swap_matches_the_stock_model", lambda: check_matches_the_stock_model(decoder))
+    lora = _compare("fast LoRA", lora_ref, lora_stock16, None, lora_fast16)
+    record_check(checks, "fast_lora_installed", lambda: _require(patched > 0, "no LoRA linear took the fast forward"))
+    record_check(checks, "fast_lora_matches_peft", lambda: check_matches_the_stock_model(lora))
+    layer_errors = _lora_layer_errors()
+    record_check(checks, "fast_lora_layer_matches_its_fp64_value", lambda: check_fast_lora_layer(layer_errors))
+    head = _compare("fused head loss", model_loss, model_loss, head_loss, head_loss)
+    record_check(checks, "fused_head_loss_matches_the_model_loss", lambda: check_matches_the_stock_model(head))
+    return {
+        "checks": checks,
+        "metrics": {f"lora_{side}_{k}": v for side, e in layer_errors.items() for k, v in e.items()},
+    }
+
+
+if __name__ == "__main__":
+    run()
