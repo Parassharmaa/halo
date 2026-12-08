@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import torch
 from peft import LoraConfig, get_peft_model
 
+from halo.kernels.launch_bound import FUSED_MIN_ROWS
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.liger.cross_entropy import fused_head_loss
@@ -34,7 +35,8 @@ from tests.common.numerics import cos_sim, fro_rel_err
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 SEED = 0
-BATCH, SEQ = 2, 96
+# Rows past FUSED_MIN_ROWS, so every fused path runs.
+BATCH, SEQ = 4, 512
 LORA_TARGETS = (
     r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
 )
@@ -50,7 +52,7 @@ BF16_ERROR_FLOOR = 5e-3
 # (unit round-off 2^-8). The A and B gradients, which PEFT computes in fp32 (~2e-7 here), go through two-term bf16
 # splits, good to about 2^-16; plain bf16 adapter GEMMs leave them near 2.4e-3. A dropped or doubled scaling, or a
 # transposed adapter, is off by order 1.
-LAYER_TOKENS, LAYER_IN, LAYER_OUT, LAYER_RANK = 512, 256, 384, 16
+LAYER_TOKENS, LAYER_IN, LAYER_OUT, LAYER_RANK = FUSED_MIN_ROWS, 256, 384, 16
 FAST_LORA_LAYER_REL_MAX = 1.5e-2
 FAST_LORA_ADAPTER_GRAD_REL_MAX = 1e-4
 
@@ -195,6 +197,51 @@ def _lora_layer_errors() -> dict[str, dict[str, float]]:
     }
 
 
+def check_fast_lora_follows_an_update() -> None:
+    """The fast path keeps its adapter splits across calls; a fused AdamW step, which updates the adapters in place,
+    must reach the next forward."""
+    torch.manual_seed(SEED)
+    base = torch.nn.Sequential(torch.nn.Linear(LAYER_IN, LAYER_OUT, bias=False))
+    model = get_peft_model(
+        base, LoraConfig(r=LAYER_RANK, lora_alpha=LAYER_RANK, target_modules=["0"], init_lora_weights=False)
+    ).cuda()
+    module = model.base_model.model[0]
+    module.base_layer.weight.data = module.base_layer.weight.data.bfloat16()
+    x = torch.randn(LAYER_TOKENS, LAYER_IN, device="cuda").bfloat16()
+    stock_before = module(x)
+    install_fast_lora_forwards(model)
+    fast_before = module(x)
+    adapters = [module.lora_A["default"].weight, module.lora_B["default"].weight]
+    optimizer = torch.optim.AdamW(adapters, lr=0.5, fused=True)  # the reference row's adamw_torch_fused
+    fast_before.float().square().mean().backward()
+    optimizer.step()
+    with torch.no_grad():
+        fast_after = module(x)
+    vars(module).pop("forward")
+    with torch.no_grad():
+        stock_after = module(x)
+    for label, got, want in (("before", fast_before, stock_before), ("after", fast_after, stock_after)):
+        err = fro_rel_err(got.double().cpu(), want.double().cpu())
+        assert err < FAST_LORA_LAYER_REL_MAX, f"fast LoRA output {label} the update off PEFT's by {err:.2e}"
+
+
+def check_fast_lora_leaves_launch_bound_rows_to_peft() -> None:
+    """Under ``FUSED_MIN_ROWS`` tokens the installed forward is PEFT's, bit for bit."""
+    torch.manual_seed(SEED)
+    base = torch.nn.Sequential(torch.nn.Linear(LAYER_IN, LAYER_OUT, bias=False))
+    model = get_peft_model(
+        base, LoraConfig(r=LAYER_RANK, lora_alpha=LAYER_RANK, target_modules=["0"], init_lora_weights=False)
+    ).cuda()
+    module = model.base_model.model[0]
+    module.base_layer.weight.data = module.base_layer.weight.data.bfloat16()
+    x = torch.randn(FUSED_MIN_ROWS - 1, LAYER_IN, device="cuda").bfloat16()
+    with torch.no_grad():
+        stock = module(x)
+        install_fast_lora_forwards(model)
+        installed = module(x)
+    assert torch.equal(installed, stock), "a launch-bound micro-batch left PEFT's forward"
+
+
 def check_fast_lora_layer(errors: dict[str, dict[str, float]]) -> None:
     for name, err in errors["fast"].items():
         bound = FAST_LORA_ADAPTER_GRAD_REL_MAX if name in ("A", "B") else FAST_LORA_LAYER_REL_MAX
@@ -251,6 +298,10 @@ def run(ctx) -> dict:
     record_check(checks, "fast_lora_matches_peft", lambda: check_matches_the_stock_model(lora))
     layer_errors = _lora_layer_errors()
     record_check(checks, "fast_lora_layer_matches_its_fp64_value", lambda: check_fast_lora_layer(layer_errors))
+    record_check(checks, "fast_lora_follows_an_optimizer_update", check_fast_lora_follows_an_update)
+    record_check(
+        checks, "fast_lora_leaves_launch_bound_rows_to_peft", check_fast_lora_leaves_launch_bound_rows_to_peft
+    )
     head = _compare("fused head loss", model_loss, model_loss, head_loss, head_loss)
     record_check(checks, "fused_head_loss_matches_the_model_loss", lambda: check_matches_the_stock_model(head))
     return {

@@ -14,6 +14,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.launch_bound import is_launch_bound
 from halo.kernels.sigmoid_gate import sigmoid_gate, warm_sigmoid_gate
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -36,9 +37,13 @@ def uses_muse_glimmer_kernels() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_KERNELS", True)
 
 
+def _rows(x: torch.Tensor) -> int:
+    return x.numel() // x.shape[-1]
+
+
 def _centered_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
     """Upstream's ``(1 + w) * rms_norm(x)`` in fp32, cast back once: Liger's Gemma casting mode."""
-    if not x.is_cuda:
+    if not x.is_cuda or is_launch_bound(_rows(x)):
         return _UPSTREAM_CENTERED_NORM_FORWARD(self, x)
     return LigerRMSNormFunction.apply(x, self.weight, self.eps, 1.0, "gemma", False)
 
@@ -54,7 +59,7 @@ def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
 
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-    glu_mul = resolve_fused_glu_mul(self.act_fn) if x.is_cuda else None
+    glu_mul = resolve_fused_glu_mul(self.act_fn) if x.is_cuda and not is_launch_bound(_rows(x)) else None
     if glu_mul is None:
         return _UPSTREAM_MLP_FORWARD(self, x)
     return self.down_proj(glu_mul(self.gate_proj(x), self.up_proj(x)))
@@ -68,7 +73,7 @@ def _attention_forward(
     cache=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Upstream's forward with the output gate on one kernel."""
+    """Upstream's forward with the output gate on one kernel where the micro-batch is not launch-bound."""
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
     query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
@@ -96,7 +101,11 @@ def _attention_forward(
         **kwargs,
     )
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = sigmoid_gate(attn_output, self.gate_proj(hidden_states))
+    gate = self.gate_proj(hidden_states)
+    if is_launch_bound(_rows(attn_output)):
+        attn_output = attn_output * torch.sigmoid(gate)
+    else:
+        attn_output = sigmoid_gate(attn_output, gate)
     return self.o_proj(attn_output), attn_weights
 
 

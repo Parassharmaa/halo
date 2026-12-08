@@ -16,6 +16,7 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.env import env_flag
+from halo.kernels.launch_bound import is_launch_bound
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import FusedHeadLossUnavailable, fused_head_loss
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -243,12 +244,13 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
             torch.autograd.grad(ce_sum, hidden)
 
     def _uses_fused_head_loss(self, model, inputs, labels) -> bool:
-        """Training batches only: eval keeps the logits its metrics and ``prediction_step`` read, and a tree plan,
-        image inputs or rows off the GPU keep the stock forward."""
+        """Training batches only: eval keeps the logits its metrics and ``prediction_step`` read, and a launch-bound
+        micro-batch, a tree plan, image inputs or rows off the GPU keep the stock forward."""
         return (
             self._fused_head_loss is not None
             and model.training
             and labels is not None
+            and not is_launch_bound(labels.numel())
             and TREE_ATTENTION_KEY not in inputs
             and not any(key.startswith("pixel_values") for key in inputs)
             and inputs["input_ids"].is_cuda

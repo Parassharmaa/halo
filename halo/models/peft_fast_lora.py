@@ -15,6 +15,7 @@ from peft.tuners.lora.layer import Linear as LoraLinear
 
 from halo.env import env_flag
 from halo.kernels.fp32_matmul import mm_fp32
+from halo.kernels.launch_bound import is_launch_bound
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +88,9 @@ def _runs_plain_forward(module: nn.Module) -> bool:
 
 def _find_fast_lora_operands(module: LoraLinear, x: torch.Tensor) -> tuple[nn.Linear, nn.Linear, float] | None:
     """``(lora_A, lora_B, scaling)`` where ``module`` computes exactly ``base(x) + scaling * B(A(x))``: one active
-    plain adapter, no dropout in training, no DoRA or variant, nothing merged; else ``None``."""
-    if not x.is_cuda or x.dtype not in _TENSOR_CORE_DTYPES:
+    plain adapter, no dropout in training, no DoRA or variant, nothing merged, enough rows to outrun PEFT's launches;
+    else ``None``."""
+    if not x.is_cuda or x.dtype not in _TENSOR_CORE_DTYPES or is_launch_bound(x.numel() // x.shape[-1]):
         return None
     if module.disable_adapters or module.merged or len(module.active_adapters) != 1:
         return None
