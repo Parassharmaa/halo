@@ -20,12 +20,17 @@ from types import SimpleNamespace
 
 import torch
 from peft import LoraConfig, get_peft_model
+from transformers.models.muse_glimmer import modeling_muse_glimmer
 
+from halo.kernels.chunked_head_ce import chunked_frozen_head_ce
+from halo.kernels.fused_rope import fused_apply_rotary_pos_emb
 from halo.kernels.launch_bound import FUSED_MIN_ROWS
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.liger.cross_entropy import fused_head_loss
-from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches, install_muse_glimmer_lora_fast_path
+from halo.models.gu_offload import GuOffloadManager
+from halo.models.head_transform import resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.peft_fast_lora import install_fast_lora_forwards
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
@@ -198,8 +203,7 @@ def _lora_layer_errors() -> dict[str, dict[str, float]]:
 
 
 def check_fast_lora_follows_an_update() -> None:
-    """The fast path keeps its adapter splits across calls; a fused AdamW step, which updates the adapters in place,
-    must reach the next forward."""
+    """A fused AdamW step updates the adapters in place and must reach the next fast-LoRA forward."""
     torch.manual_seed(SEED)
     base = torch.nn.Sequential(torch.nn.Linear(LAYER_IN, LAYER_OUT, bias=False))
     model = get_peft_model(
@@ -246,6 +250,109 @@ def check_fast_lora_layer(errors: dict[str, dict[str, float]]) -> None:
     for name, err in errors["fast"].items():
         bound = FAST_LORA_ADAPTER_GRAD_REL_MAX if name in ("A", "B") else FAST_LORA_LAYER_REL_MAX
         assert err < bound, f"fast LoRA {name} off its fp64 value by {err:.2e} (PEFT {errors['peft'][name]:.2e})"
+
+
+def check_fused_rope_matches_upstream() -> None:
+    """``fused_apply_rotary_pos_emb`` matches upstream's half-split RoPE in forward and backward."""
+    torch.manual_seed(SEED)
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 1.5e-2)):
+        q0 = torch.randn(2, 8, 64, 64, device="cuda", dtype=dtype, requires_grad=True)
+        k0 = torch.randn(2, 2, 64, 64, device="cuda", dtype=dtype, requires_grad=True)
+        cos = torch.randn(2, 64, 64, device="cuda", dtype=dtype)
+        sin = torch.randn(2, 64, 64, device="cuda", dtype=dtype)
+        q1, k1 = q0.detach().clone().requires_grad_(True), k0.detach().clone().requires_grad_(True)
+        dq_out, dk_out = torch.randn_like(q0), torch.randn_like(k0)
+
+        qo0, ko0 = modeling_muse_glimmer.apply_rotary_pos_emb(q0, k0, cos, sin)
+        (qo0 * dq_out).sum().add((ko0 * dk_out).sum()).backward()
+        qo1, ko1 = fused_apply_rotary_pos_emb(q1, k1, cos, sin)
+        (qo1 * dq_out).sum().add((ko1 * dk_out).sum()).backward()
+
+        for label, got, want in (
+            ("q_out", qo1, qo0),
+            ("k_out", ko1, ko0),
+            ("dq", q1.grad, q0.grad),
+            ("dk", k1.grad, k0.grad),
+        ):
+            err = fro_rel_err(got.float().cpu(), want.float().cpu())
+            assert err < tol, f"fused RoPE ({dtype}) {label} off upstream by {err:.2e}"
+
+
+def check_chunked_frozen_head_ce_matches_flce(state: dict, input_ids: torch.Tensor) -> None:
+    """``chunked_frozen_head_ce`` matches Liger FLCE on loss, predicted tokens and hidden gradient."""
+    model = _model(state, torch.bfloat16)
+    head = model.get_output_embeddings()
+    transform = resolve_head_transform(model)
+    fused = fused_head_loss(model)
+    n_rows = 256
+    h0 = torch.randn(n_rows, head.in_features, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    h1 = h0.detach().clone().requires_grad_(True)
+    targets = input_ids.reshape(-1)[:n_rows].contiguous()
+    l0, p0 = fused(h0, targets, frozen_head=True)
+    l0.backward()
+    l1, p1 = chunked_frozen_head_ce(
+        transform.scale_hidden(h1),
+        head.weight.detach(),
+        targets,
+        logit_scale=float(transform.logit_scale or 1.0),
+        softcap=float(transform.softcap or 0.0),
+        chunk_rows=64,
+    )
+    l1.backward()
+    loss_rel = abs(l1.item() - l0.item()) / max(abs(l0.item()), 1e-6)
+    grad_rel = fro_rel_err(h1.grad.float().cpu(), h0.grad.float().cpu())
+    assert loss_rel < 1e-4, f"chunked head CE loss off FLCE by {loss_rel:.2e}"
+    assert grad_rel < 5e-3, f"chunked head CE hidden grad off FLCE by {grad_rel:.2e}"
+    assert torch.equal(p0, p1), "chunked head CE predicted tokens differ from FLCE"
+
+
+def check_fused_glimmer_lora_matches_peft(state: dict, input_ids: torch.Tensor) -> None:
+    """Fused PreNorm+MLP, QKVG, Gate+OProj, RNG-replayed dropout and async ``gu`` offload match stock PEFT."""
+    # 1. Zero-dropout numerical check against stock PEFT (bf16 adapters, matching Halo's AdamWBF16 layout).
+    stock = _lora_model(state, torch.bfloat16)
+    for name, param in stock.named_parameters():
+        if "lora_" in name:
+            param.data = param.data.bfloat16()
+    ref_loss, ref_grads = _loss_and_grads(stock, input_ids)
+    del stock
+
+    fused = _lora_model(state, torch.bfloat16)
+    for name, param in fused.named_parameters():
+        if "lora_" in name:
+            param.data = param.data.bfloat16()
+    n_installed = install_muse_glimmer_lora_fast_path(fused, gradient_checkpointing=False)
+    assert n_installed > 0, "install_muse_glimmer_lora_fast_path installed 0 layers"
+    # Exercise async gu offload on half the layers!
+    layers = fused.base_model.model.model.language_model.layers
+    mgr = GuOffloadManager(torch.device("cuda", 0))
+    offloaded = []
+    for idx, layer in enumerate(layers):
+        layer._halo_gu_offload_mgr = mgr
+        if idx % 2 == 0:
+            layer._halo_offload_gu = True
+            offloaded.append(layer.self_attn.layer_idx)
+    mgr.reset_step(offloaded)
+    got_loss, got_grads = _loss_and_grads(fused, input_ids)
+    loss_rel = abs(got_loss - ref_loss) / abs(ref_loss)
+    assert loss_rel < 5e-3, f"fused Glimmer LoRA loss {got_loss} vs stock {ref_loss} (rel {loss_rel:.2e})"
+    assert set(got_grads) == set(ref_grads), "fused Glimmer LoRA gradient key set differs from stock"
+    med_err = statistics.median(fro_rel_err(got_grads[k], ref_grads[k]) for k in ref_grads)
+    assert med_err < 3e-2, f"fused Glimmer LoRA median grad error {med_err:.3e}"
+    del fused
+
+    # 2. Finite loss & matching grad keys under lora_dropout=0.05 (RNG-replayed backward).
+    torch.manual_seed(SEED + 2)
+    drop_peft = get_peft_model(
+        _model(state, torch.bfloat16),
+        LoraConfig(r=8, lora_alpha=16, target_modules=LORA_TARGETS, lora_dropout=0.05, init_lora_weights=False),
+    )
+    for name, param in drop_peft.named_parameters():
+        if "lora_" in name:
+            param.data = param.data.bfloat16()
+    assert install_muse_glimmer_lora_fast_path(drop_peft, gradient_checkpointing=True) > 0
+    drop_loss, drop_grads = _loss_and_grads(drop_peft, input_ids)
+    assert torch.isfinite(torch.tensor(drop_loss)) and abs(drop_loss - ref_loss) / abs(ref_loss) < 5e-2
+    assert set(drop_grads) == set(ref_grads) and all(torch.isfinite(g).all() for g in drop_grads.values())
 
 
 def _require(condition: bool, message: str) -> None:
@@ -304,6 +411,13 @@ def run(ctx) -> dict:
     )
     head = _compare("fused head loss", model_loss, model_loss, head_loss, head_loss)
     record_check(checks, "fused_head_loss_matches_the_model_loss", lambda: check_matches_the_stock_model(head))
+    record_check(checks, "fused_rope_matches_upstream", check_fused_rope_matches_upstream)
+    record_check(
+        checks, "chunked_frozen_head_ce_matches_flce", lambda: check_chunked_frozen_head_ce_matches_flce(state, input_ids)
+    )
+    record_check(
+        checks, "fused_glimmer_lora_matches_peft", lambda: check_fused_glimmer_lora_matches_peft(state, input_ids)
+    )
     return {
         "checks": checks,
         "metrics": {f"lora_{side}_{k}": v for side, e in layer_errors.items() for k, v in e.items()},

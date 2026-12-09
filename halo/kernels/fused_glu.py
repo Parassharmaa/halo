@@ -205,6 +205,59 @@ def _glu_bwd_kernel(
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _silu_bwd_and_mid_inplace_kernel(
+    gate_ptr,
+    up_ptr,
+    dout_ptr,
+    n_rows,
+    width,
+    stride_gate,
+    stride_up,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    """Single-pass SiLU-GLU backward + forward recompute, writing ``(dgate, dup)`` in place over ``(gate, up)`` and
+    ``mid = silu(gate) * up`` in place over ``dout`` with zero temporary allocations."""
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_rows)
+        gate_offs = row * stride_gate + cols
+        up_offs = row * stride_up + cols
+        dout_offs = row * width + cols
+        gate = tl.load(gate_ptr + gate_offs, mask=mask).to(tl.float32)
+        up = tl.load(up_ptr + up_offs, mask=mask).to(tl.float32)
+        dout = tl.load(dout_ptr + dout_offs, mask=mask).to(tl.float32)
+        s = tl.sigmoid(gate)
+        act = gate * s
+        tl.store(dout_ptr + dout_offs, act * up, mask=mask)
+        tl.store(gate_ptr + gate_offs, dout * up * (s * (1.0 + gate * (1.0 - s))), mask=mask)
+        tl.store(up_ptr + up_offs, dout * act, mask=mask)
+
+
+def silu_bwd_and_recompute_inplace(gate_up: torch.Tensor, grad_out: torch.Tensor) -> None:
+    """Overwrites packed ``gate_up`` ``[N, 2M]`` with ``[dgate | dup]`` and contiguous ``grad_out`` ``[N, M]`` with
+    recomputed ``silu(gate) * up`` in one Triton pass and zero extra memory."""
+    n_rows = gate_up.shape[0]
+    width = gate_up.shape[1] // 2
+    gate = gate_up[:, :width]
+    up = gate_up[:, width:]
+    grid, tile = _glu_launch(n_rows, width)
+    _silu_bwd_and_mid_inplace_kernel[grid](
+        gate, up, grad_out, n_rows, width, gate.stride(0), up.stride(0), **tile
+    )
+
+
+def warm_silu_bwd_and_recompute(device: torch.device, dtype: torch.dtype, width: int) -> None:
+    """Compile the in-place SiLU backward+recompute kernel for ``(device, dtype, width)``. Rank-local."""
+    gate_up = torch.zeros(16, 2 * width, dtype=dtype, device=device)
+    grad_out = torch.zeros(16, width, dtype=dtype, device=device)
+    silu_bwd_and_recompute_inplace(gate_up, grad_out)
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()

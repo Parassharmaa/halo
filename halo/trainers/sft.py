@@ -16,11 +16,15 @@ from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.env import env_flag
+from halo.kernels.chunked_head_ce import chunked_frozen_head_ce, warm_chunked_head_ce
 from halo.kernels.launch_bound import is_launch_bound
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import FusedHeadLossUnavailable, fused_head_loss
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.adaptive_checkpointing import AdaptiveCheckpointingController
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.families.muse_glimmer import install_muse_glimmer_lora_fast_path
+from halo.models.head_transform import resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
@@ -141,6 +145,8 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
     # ``(backbone, fused CE)`` when the training loss skips the logits; set at construction.
     _fused_head_loss = None
+    _fused_head_runs_launch_bound: bool = False
+    _adaptive_gc = None
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -160,8 +166,13 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
         self._configure_distributed_modes()
         # Only on this class's own loss: a subclass's loss is validated with neither path.
         if type(self).compute_loss is DistributedSFTTrainer.compute_loss and isinstance(self.model, torch.nn.Module):
+            if self.accelerator.num_processes == 1 and self.args.n_gpu <= 1:
+                install_muse_glimmer_lora_fast_path(
+                    self.model, gradient_checkpointing=bool(getattr(self.args, "gradient_checkpointing", False))
+                )
             install_fast_lora_forwards(self.model)
             self._fused_head_loss = self._resolve_fused_head_loss()
+            self._adaptive_gc = AdaptiveCheckpointingController.create(self.model, self.args, self.accelerator)
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
 
@@ -171,6 +182,8 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
         self._warn_once_on_empty_labels(inputs)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
+        if self._adaptive_gc is not None:
+            self._adaptive_gc.prepare_step(inputs, training=model.training)
         config = self.parallelism_config
         cp_shard = (self.cp_config.cp_rank, config.cp_size) if config.is_cp_mode else None
         if cp_shard is not None:
@@ -198,7 +211,7 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
 
     def _resolve_fused_head_loss(self):
         """``(backbone, fused CE)`` where the training loss can come from the backbone's last hidden state through
-        Liger's fused linear cross-entropy on the supervised positions alone, with no ``[tokens, vocab]`` logits: one
+        a fused linear cross-entropy on the supervised positions alone, with no ``[tokens, vocab]`` logits: one
         process, a dense model, the plain ``nll`` loss and nothing that reads logits, the router aux loss or the MTP
         term. Else ``None``, with the reason logged once. Warms the kernels it will run."""
         args = self.args
@@ -228,6 +241,34 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
             return None
         head = base.get_output_embeddings()
         frozen = not head.weight.requires_grad
+        transform = resolve_head_transform(base)
+        if (
+            frozen
+            and head.bias is None
+            and head.weight.is_cuda
+            and head.weight.dtype in (torch.bfloat16, torch.float16)
+            and transform.vocab_size is None
+        ):
+            logit_scale = float(transform.logit_scale) if transform.logit_scale is not None else 1.0
+            softcap = float(transform.softcap) if transform.softcap is not None else 0.0
+            with torch.enable_grad():
+                warm_chunked_head_ce(
+                    head.weight.device,
+                    head.weight.dtype,
+                    head.weight.shape[0],
+                    head.weight.shape[1],
+                    softcap=softcap,
+                )
+            self._fused_head_runs_launch_bound = True
+            logger.info("SFT loss runs on the supervised positions through the chunked frozen-head CE")
+
+            def _chunked_ce(hidden: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                scaled = transform.scale_hidden(hidden)
+                return chunked_frozen_head_ce(
+                    scaled, head.weight.detach(), targets, logit_scale=logit_scale, softcap=softcap
+                )
+
+            return backbone, _chunked_ce
         if head.weight.is_cuda:
             with torch.enable_grad():
                 self._warm_fused_head_loss(fused, head, frozen)
@@ -245,12 +286,13 @@ class DistributedSFTTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, SF
 
     def _uses_fused_head_loss(self, model, inputs, labels) -> bool:
         """Training batches only: eval keeps the logits its metrics and ``prediction_step`` read, and a launch-bound
-        micro-batch, a tree plan, image inputs or rows off the GPU keep the stock forward."""
+        micro-batch (unless the 2,048-row chunked head CE is active), a tree plan, image inputs or rows off the GPU
+        keep the stock forward."""
         return (
             self._fused_head_loss is not None
             and model.training
             and labels is not None
-            and not is_launch_bound(labels.numel())
+            and (self._fused_head_runs_launch_bound or not is_launch_bound(labels.numel()))
             and TREE_ATTENTION_KEY not in inputs
             and not any(key.startswith("pixel_values") for key in inputs)
             and inputs["input_ids"].is_cuda

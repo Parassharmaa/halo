@@ -33,6 +33,40 @@ def _gate_bwd_kernel(x_ptr, gate_ptr, dout_ptr, dx_ptr, dgate_ptr, n_elements, B
     tl.store(dgate_ptr + offs, dx * x * (1.0 - s), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_elements"])
+def _gate_bwd_and_out_inplace_kernel(x_ptr, gate_ptr, dout_ptr, dx_ptr, dgate_ptr, n_elements, BLOCK: tl.constexpr):
+    """Single-pass sigmoid-gate backward + forward recompute: writes ``dx`` and ``dgate`` and overwrites ``dout``
+    in place with ``x * sigmoid(gate)``."""
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+    gate = tl.load(gate_ptr + offs, mask=mask).to(tl.float32)
+    dout = tl.load(dout_ptr + offs, mask=mask).to(tl.float32)
+    s = tl.sigmoid(gate)
+    dx = dout * s
+    tl.store(dout_ptr + offs, x * s, mask=mask)
+    tl.store(dx_ptr + offs, dx, mask=mask)
+    tl.store(dgate_ptr + offs, dx * x * (1.0 - s), mask=mask)
+
+
+def sigmoid_gate_forward_raw(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Contiguous ``x * sigmoid(gate)`` without autograd tracking."""
+    out = torch.empty_like(x)
+    n = x.numel()
+    _gate_fwd_kernel[(triton.cdiv(n, _BLOCK),)](x, gate, out, n, BLOCK=_BLOCK)
+    return out
+
+
+def sigmoid_gate_bwd_and_recompute_inplace(
+    x: torch.Tensor, gate: torch.Tensor, dout: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes ``(dx, dgate)`` and overwrites contiguous ``dout`` in place with ``x * sigmoid(gate)``."""
+    dx, dgate = torch.empty_like(x), torch.empty_like(gate)
+    n = x.numel()
+    _gate_bwd_and_out_inplace_kernel[(triton.cdiv(n, _BLOCK),)](x, gate, dout, dx, dgate, n, BLOCK=_BLOCK)
+    return dx, dgate
+
+
 class _SigmoidGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -60,8 +94,10 @@ def sigmoid_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
 
 
 def warm_sigmoid_gate(device: torch.device, dtype: torch.dtype) -> None:
-    """Compile both directions for ``dtype`` on ``device``. Rank-local."""
+    """Compile all sigmoid-gate kernels for ``dtype`` on ``device``. Rank-local."""
     x = torch.zeros(1, 16, dtype=dtype, device=device, requires_grad=True)
     gate = torch.zeros_like(x, requires_grad=True)
     out = sigmoid_gate(x, gate)
     torch.autograd.grad(out, (x, gate), torch.ones_like(out))
+    dout = torch.zeros(1, 16, dtype=dtype, device=device)
+    sigmoid_gate_bwd_and_recompute_inplace(x.detach(), gate.detach(), dout)
