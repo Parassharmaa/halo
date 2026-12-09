@@ -8,6 +8,7 @@
 - Reference row (optimization tracks): qwen3-4b-data-processing-cpu16
 - Best-use tracks: modal
 - Team lead: @Parassharmaa
+- Writeup: https://huggingface.co/spaces/blazeofchi/halo-opt-hf-data-processing
 - Branch of the public fork that holds the final code: work
 
 ## What changed and why
